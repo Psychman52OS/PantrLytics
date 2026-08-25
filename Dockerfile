@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1
 # ---------- Builder ----------
 FROM python:3.12-slim AS builder
 
@@ -28,11 +29,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-COPY --from=builder /build/wheels /wheels
 COPY app/ /app/
 
-RUN pip install --no-cache-dir --no-index --find-links=/wheels -r requirements.txt \
- && rm -rf /wheels
+# The wheels are bind-mounted from the builder stage rather than COPYed in. A
+# COPY commits them to their own layer, and the `rm -rf` that used to follow
+# could only write a whiteout on top of that layer -- it cannot remove a layer
+# that is already committed, so the wheels shipped in every pull. A bind mount
+# is never committed to a layer, so there is nothing left to remove.
+RUN --mount=type=bind,from=builder,source=/build/wheels,target=/wheels \
+    pip install --no-cache-dir --no-index --find-links=/wheels -r requirements.txt
 
 ENV PYTHONUNBUFFERED=1
 ENV PORT=8099
