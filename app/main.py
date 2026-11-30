@@ -46,7 +46,7 @@ except Exception as e:
 # Timezone / datetime formatting helper
 # -------------------------------------------------
 LOCAL_TZ = tzlocal.get_localzone()
-APP_VERSION = "2026.10.19.1"
+APP_VERSION = "2026.12.01"
 APP_INTERNAL_PORT = 8099
 
 
@@ -3675,6 +3675,7 @@ async def new_item(
     product_barcode: str = Form(""),
     amount_left: str = Form(""),
     scan_photo: str = Form(""),
+    reuse_serial: str = Form(""),
     photos: List[UploadFile] = File([]),
 ):
     # Pydantic v2 won't coerce empty string "" to None for Optional[int], so
@@ -3694,6 +3695,8 @@ async def new_item(
         origin_date_labels = get_origin_date_label_names(session)
 
     if request.method == "GET":
+        with Session(engine) as session:
+            reuse = _reusable_serial(session, request.query_params.get("serial"))
         return templates.TemplateResponse(
             "new.html",
             {
@@ -3706,7 +3709,7 @@ async def new_item(
                 "required_fields": required_fields,
                 "audit_window_days": audit_window_days,
                 "origin_date_labels": origin_date_labels,
-                "form_values": {},
+                "form_values": {"reuse_serial": reuse} if reuse else {},
                 "error": "",
             },
         )
@@ -3789,6 +3792,7 @@ async def new_item(
                     "product_barcode": product_barcode,
                     "amount_left": amount_left,
                     "scan_photo": scan_photo,
+                    "reuse_serial": reuse_serial,
                 },
             },
             status_code=400,
@@ -3802,7 +3806,7 @@ async def new_item(
         ensure_unit_entry(session, unit)
         ensure_unit_entry(session, unit)
 
-        serial = next_serial(session)
+        serial = _reusable_serial(session, reuse_serial) or next_serial(session)
         item = Item(
             serial_number=serial,
             name=name or "Unnamed Item",
@@ -3845,13 +3849,36 @@ async def new_item(
     )
 
 
+_REUSABLE_SERIAL = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+
+
+def _reusable_serial(session: Session, serial: Optional[str]) -> str:
+    """A deleted item's label code, if a new item can take it so the printed label works again."""
+    serial = (serial or "").strip()
+    if not serial or not _REUSABLE_SERIAL.match(serial):
+        return ""
+    taken = session.exec(select(Item).where(Item.serial_number == serial)).first()
+    return "" if taken else serial
+
+
+def _missing_item_page(request: Request, serial: str = ""):
+    """Shown when a label or link points to an item that has been deleted, instead of an empty 404."""
+    serial = serial if _REUSABLE_SERIAL.match(serial or "") else ""
+    print(f"[show_item] not found: serial={serial or '-'}")
+    return templates.TemplateResponse(
+        "missing_item.html",
+        {"request": request, "serial": serial},
+        status_code=404,
+    )
+
+
 @app.get("/item/{item_id}", name="show_item", response_class=HTMLResponse)
 def show_item(request: Request, item_id: int):
     with Session(engine) as session:
         item = session.get(Item, item_id)
         if not item:
             print(f"[show_item] item {item_id} not found")
-            return Response(status_code=404)
+            return _missing_item_page(request)
         photos = get_item_photos(session, item_id)
         object.__setattr__(item, "expiry_info", _expiry_info(item))
         audit_window = int(_get_setting(session, "audit_window_days", "30") or "30")
@@ -3900,7 +3927,7 @@ def show_by_serial(request: Request, serial: str):
             select(Item).where(Item.serial_number == serial)
         ).first()
         if not item:
-            return Response(status_code=404)
+            return _missing_item_page(request, serial)
         photos = get_item_photos(session, item.id)
         object.__setattr__(item, "expiry_info", _expiry_info(item))
     link = build_item_link(item, request=request)

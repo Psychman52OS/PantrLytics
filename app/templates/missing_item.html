@@ -1,0 +1,28 @@
+{% extends "layout.html" %}
+{% block title %}Item not found · Pantrlytics{% endblock %}
+
+{% block content %}
+<section class="card">
+  <header class="page-header">
+    <div class="page-header-text">
+      <h1 class="page-title">This item isn't in PantrLytics any more</h1>
+      <p class="page-subtitle">
+        {% if serial %}The label scanned fine, but the item it points to has been deleted.{% else %}The item this link points to has been deleted.{% endif %}
+        Deleted items are removed for good. Items marked as depleted stay in the list, with the date they were used up.
+      </p>
+    </div>
+  </header>
+
+  {% if serial %}
+  <p>If you still have it, add it again. The new item takes this label's code, so this label works again.</p>
+  <p class="muted" style="font-size:12px;">Label code: <span class="code">{{ serial }}</span></p>
+  {% endif %}
+
+  <div class="btn-group" style="margin-top:12px;">
+    {% if serial %}
+    <a class="btn btn-accent" href="{{ url_for('new_item') }}?serial={{ serial | urlencode }}">Add it again</a>
+    {% endif %}
+    <a class="btn" href="{{ url_for('index') }}">Back to the list</a>
+  </div>
+</section>
+{% endblock %}

@@ -1,5 +1,11 @@
 # PantrLytics Changelog
 
+## 2026.12.01
+
+### Improvements
+- Scanning the label of a deleted item used to open a blank page. It now says the item has been deleted (deleted items are gone for good, unlike depleted ones) and offers **Add it again**: the new item takes the label's code, so the printed label works again. Old item links (`/item/{id}`) to a deleted item show the same page.
+- The Delete prompt now says the label will stop working, and points to **Mark Depleted** for something that has been used up.
+
 ## 2026.10.19.1
 
 ### Improvements

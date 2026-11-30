@@ -162,7 +162,7 @@
 
       <div class="sidebar-section sidebar-section-danger">
         <form method="post" action="{{ url_for('delete_item', item_id=item.id) }}" style="display:contents"
-              onsubmit="return confirm('Delete this item permanently?');">
+              onsubmit="return confirm('Delete this item for good? Its label will stop working. If it has been used up, press Cancel and use Mark Depleted instead.');">
           <button class="btn btn-danger sidebar-btn" type="submit">
             {{ 'Delete Permanently' if item.depleted_at else 'Delete Item' }}
           </button>

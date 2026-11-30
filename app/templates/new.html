@@ -18,6 +18,9 @@
   {% if scan_notice %}
     <div class="alert-expiry ok">{{ scan_notice }}</div>
   {% endif %}
+  {% if form_values.reuse_serial %}
+    <div class="alert-expiry ok">This item takes the code from the label you scanned, so that label works again once it's saved.</div>
+  {% endif %}
   {% if link_candidates %}
   <form class="form-grid" method="post" id="link-form" action="" style="margin-bottom:16px;">
     <input type="hidden" name="product_barcode" value="{{ form_values.product_barcode }}">
@@ -45,6 +48,7 @@
 
   <form class="form-grid js-validate-required" method="post" action="{{ url_for('new_item') }}" enctype="multipart/form-data">
     <input type="hidden" name="scan_photo" value="{{ form_values.scan_photo or '' }}">
+    <input type="hidden" name="reuse_serial" value="{{ form_values.reuse_serial or '' }}">
     {% set front_first = form_values.scan_photo and has_label_reader and not form_values.name %}
     {% if front_first %}
     <div class="field field--full">
