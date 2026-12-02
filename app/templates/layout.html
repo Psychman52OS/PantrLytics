@@ -63,6 +63,7 @@
         <nav class="nav" id="main-nav" style="flex-wrap:wrap; gap:22px; padding-left:0; font-size:17px;">
           <a href="{{ url_for('index') }}">All Items</a>
           <a href="{{ url_for('new_item') }}">New Item</a>
+          <a href="{{ url_for('scan_page') }}">Scan</a>
           <a href="{{ url_for('label_designer') }}">Designer</a>
           <a href="{{ url_for('reports') }}">Reports</a>
           <a href="{{ url_for('review_page') }}">Review</a>
@@ -98,9 +99,9 @@
         <span class="bottom-nav-icon">＋</span>
         <span class="bottom-nav-label">New</span>
       </a>
-      <a class="bottom-nav-item" href="{{ url_for('label_designer') }}">
-        <span class="bottom-nav-icon">🏷</span>
-        <span class="bottom-nav-label">Designer</span>
+      <a class="bottom-nav-item" href="{{ url_for('scan_page') }}">
+        <span class="bottom-nav-icon">📷</span>
+        <span class="bottom-nav-label">Scan</span>
       </a>
       <a class="bottom-nav-item" href="{{ url_for('reports') }}">
         <span class="bottom-nav-icon">📊</span>
@@ -118,6 +119,7 @@
     <div class="bottom-sheet-backdrop" id="bottom-sheet-backdrop"></div>
     <div class="bottom-sheet-content">
       <div class="bottom-sheet-handle"></div>
+      <a class="bottom-sheet-item" href="{{ url_for('label_designer') }}">🏷 Designer</a>
       <a class="bottom-sheet-item" href="{{ url_for('review_page') }}">🔍 Review Items</a>
       <a class="bottom-sheet-item" href="{{ url_for('admin') }}">⚙ Admin &amp; Settings</a>
       <a class="bottom-sheet-item" href="{{ url_for('backup_page') }}">💾 Backup</a>
@@ -128,6 +130,110 @@
 <script>
   const dlg  = document.getElementById('app-modal');
   const body = document.getElementById('app-modal-body');
+
+  const escapeSelectorId = window.CSS?.escape || (value => value.replace(/[^a-zA-Z0-9_-]/g, '\\$&'));
+
+  function enhanceDatalistInputs(root = document) {
+    root.querySelectorAll('input[list]').forEach(input => {
+      if (!(input instanceof HTMLInputElement)) return;
+      if (input.dataset.mobileComboboxEnhanced === '1') return;
+
+      const listId = input.getAttribute('list');
+      const datalist = listId
+        ? root.querySelector?.(`#${escapeSelectorId(listId)}`) || document.getElementById(listId)
+        : null;
+      if (!datalist) return;
+
+      const values = Array.from(datalist.querySelectorAll('option'))
+        .map(option => option.value || option.textContent || '')
+        .map(value => value.trim())
+        .filter(Boolean)
+        .filter((value, index, all) => all.indexOf(value) === index);
+      if (!values.length) return;
+
+      input.dataset.mobileComboboxEnhanced = '1';
+      input.setAttribute('autocomplete', 'off');
+      input.setAttribute('role', 'combobox');
+      input.setAttribute('aria-expanded', 'false');
+
+      const wrapper = document.createElement('div');
+      wrapper.className = 'mobile-combobox';
+      input.parentNode.insertBefore(wrapper, input);
+      wrapper.appendChild(input);
+
+      const toggle = document.createElement('button');
+      toggle.type = 'button';
+      toggle.className = 'mobile-combobox-toggle';
+      toggle.setAttribute('aria-label', 'Show existing options');
+      toggle.textContent = '▾';
+
+      const panel = document.createElement('div');
+      panel.className = 'mobile-combobox-panel';
+      panel.hidden = true;
+
+      wrapper.appendChild(toggle);
+      wrapper.appendChild(panel);
+
+      function filteredValues() {
+        const query = input.value.trim().toLowerCase();
+        if (!query) return values;
+        return values.filter(value => value.toLowerCase().includes(query));
+      }
+
+      function render() {
+        const matches = filteredValues();
+        panel.innerHTML = '';
+        if (!matches.length) {
+          const empty = document.createElement('div');
+          empty.className = 'mobile-combobox-empty';
+          empty.textContent = 'No saved options';
+          panel.appendChild(empty);
+          return;
+        }
+        matches.forEach(value => {
+          const option = document.createElement('button');
+          option.type = 'button';
+          option.className = 'mobile-combobox-option';
+          option.textContent = value;
+          option.addEventListener('pointerdown', event => event.preventDefault());
+          option.addEventListener('click', () => {
+            input.value = value;
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+            input.dispatchEvent(new Event('change', { bubbles: true }));
+            close();
+            input.focus();
+          });
+          panel.appendChild(option);
+        });
+      }
+
+      function open() {
+        render();
+        panel.hidden = false;
+        input.setAttribute('aria-expanded', 'true');
+      }
+
+      function close() {
+        panel.hidden = true;
+        input.setAttribute('aria-expanded', 'false');
+      }
+
+      input.addEventListener('focus', open);
+      input.addEventListener('click', open);
+      input.addEventListener('input', open);
+      input.addEventListener('keydown', event => {
+        if (event.key === 'Escape') close();
+      });
+      toggle.addEventListener('click', () => {
+        if (panel.hidden) open();
+        else close();
+        input.focus();
+      });
+      document.addEventListener('pointerdown', event => {
+        if (!wrapper.contains(event.target)) close();
+      });
+    });
+  }
 
   async function openModal(url) {
     try {
@@ -166,6 +272,8 @@
           }
         });
       })();
+
+      enhanceDatalistInputs(body);
 
       if (typeof dlg.showModal === "function") {
         dlg.showModal();
@@ -301,6 +409,8 @@
     label.textContent = files.length > 3 ? `${files.length} files selected (${names}…)` : names;
   });
 
+  enhanceDatalistInputs(document);
+
   // Hamburger nav toggle (desktop fallback, hidden on mobile)
   (function () {
     const toggle = document.getElementById('nav-toggle');
@@ -335,6 +445,20 @@
     btn.addEventListener('click', open);
     backdrop.addEventListener('click', close);
   })();
+
+  // ── Amount left quick buttons (delegated — the edit form loads into a modal) ──
+  // Unopened packs count in full; the button sets how much of the open one is left
+  document.addEventListener('click', (e) => {
+    const btn = e.target.closest('.js-amount-quick button');
+    if (!btn) return;
+    const form = btn.closest('form') || document;
+    const sizeInput = form.querySelector('[name="pack_size"]');
+    const size = parseFloat(sizeInput && sizeInput.value);
+    if (!size) { if (sizeInput) sizeInput.focus(); return; }
+    const packs = parseInt((form.querySelector('[name="quantity"]') || {}).value, 10) || 1;
+    const amount = (packs - 1) * size + parseFloat(btn.dataset.frac) * size;
+    form.querySelector('[name="amount_left"]').value = Math.round(amount * 10) / 10;
+  });
 
   // ── Set-thumbnail star button (delegated — works inside modals loaded via innerHTML) ──
   document.addEventListener('click', (e) => {

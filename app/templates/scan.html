@@ -1,0 +1,89 @@
+{% extends "layout.html" %}
+{% block title %}Scan · Inventory & Labels{% endblock %}
+{% block content %}
+<section class="card">
+  <h2 class="card-title">Scan a product</h2>
+
+  {% if error %}
+    <div class="alert-expiry danger">{{ error }}</div>
+  {% endif %}
+
+  {% if match %}
+    {% set left %}{{ match.quantity }} {{ match.unit or "" }}{% if match.amount_left is not none and match.pack_unit %}, {{ match.amount_left|round|int }} {{ match.pack_unit }}{% endif %}{% endset %}
+    {% if done == "used" %}
+    <div class="alert-expiry ok">Used 1 of <strong>{{ match.name }}</strong>.
+      {% if match.depleted_at %}That was the last one, so it is marked used up.{% else %}Left: {{ left }}.{% endif %}</div>
+    {% elif done == "dated" %}
+    <div class="alert-expiry ok">Best-before on <strong>{{ match.name }}</strong> set to {{ match.use_by_date }}.</div>
+    {% elif done == "linked" %}
+    <div class="alert-expiry ok">Barcode saved on <strong>{{ match.name }}</strong> ({{ left }}). Scans of it will find this row from now on.</div>
+    {% else %}
+    <div class="alert-expiry ok">Already in PantrLytics: <strong>{{ match.name }}</strong>
+      ({{ left }}{% if match.depleted_at %}, used up{% endif %}).</div>
+    {% endif %}
+    <div class="actions" style="margin-top:12px;">
+      {% if not match.depleted_at and done != "used" %}
+      <form method="post" action="{{ url_for('scan_use', item_id=match.id) }}" style="display:inline;">
+        <button class="btn" type="submit">Used 1 pack</button>
+      </form>
+      {% endif %}
+      <form method="post" action="{{ url_for('scan_restock', item_id=match.id) }}" style="display:inline;">
+        <input type="hidden" name="product_barcode" value="{{ barcode or '' }}">
+        <button class="btn{% if not match.depleted_at %} btn-secondary{% endif %}" type="submit">Add 1 pack</button>
+      </form>
+      <a class="btn btn-secondary" href="{{ url_for('show_item', item_id=match.id) }}">Open item</a>
+      <a class="btn btn-secondary" href="{{ url_for('scan_page') }}">Scan another</a>
+    </div>
+    {% if match.use_by_estimated and not match.depleted_at %}
+    <form method="post" action="{{ url_for('scan_date', item_id=match.id) }}" enctype="multipart/form-data" style="margin-top:16px;">
+      <p class="muted">Best-before {{ match.use_by_date }} is an estimate. Set the real date from the pack.</p>
+      <div class="photo-input-row">
+        <input class="input" type="date" name="use_by_date" aria-label="Best-before date">
+        <button class="btn btn-secondary" type="submit">Set the real date</button>
+      </div>
+      {% if has_label_reader %}
+      <label class="file-input" style="margin-top:10px;">
+        <span class="file-btn">📷 Photograph the date</span>
+        <input class="input" type="file" name="photo" accept="image/*" capture="environment" onchange="this.form.submit()">
+        <span class="file-name">Reads the best-before for you</span>
+      </label>
+      {% endif %}
+    </form>
+    {% endif %}
+  {% else %}
+    <p class="muted">Take a photo of the barcode, close enough that it fills about a third of the picture. If there is no barcode, photograph the front of the pack{% if not has_label_reader %} (reading the label needs an Anthropic API key in the add-on configuration){% endif %}.</p>
+    <form id="scan-form" method="post" action="{{ url_for('scan_submit') }}" enctype="multipart/form-data">
+      <div class="photo-input-row">
+        <label class="file-input">
+          <span class="file-btn">📷 Take photo</span>
+          <input class="input" id="scan-photo" type="file" name="photo" accept="image/*" capture="environment">
+          <span class="file-name">Camera</span>
+        </label>
+        <label class="file-input">
+          <span class="file-btn">🖼 Choose file</span>
+          <input class="input" type="file" name="photo" accept="image/*" id="scan-file">
+          <span class="file-name">From photos</span>
+        </label>
+      </div>
+      <p class="muted" id="scan-status" hidden>Reading the photo…</p>
+    </form>
+  {% endif %}
+</section>
+<script>
+(function(){
+  const form = document.getElementById('scan-form');
+  if (!form) return;
+  const inputs = [document.getElementById('scan-photo'), document.getElementById('scan-file')];
+  inputs.forEach(function(input){
+    if (!input) return;
+    input.addEventListener('change', function(){
+      if (!input.files || !input.files.length) return;
+      // Send only the input that was used
+      inputs.forEach(function(other){ if (other && other !== input) other.disabled = true; });
+      document.getElementById('scan-status').hidden = false;
+      form.submit();
+    });
+  });
+})();
+</script>
+{% endblock %}

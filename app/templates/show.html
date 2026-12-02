@@ -38,7 +38,7 @@
           Expires in {{ expiry_info.days }} day{% if expiry_info.days != 1 %}s{% endif %}
         {% endif %}
       </strong>
-      <span class="muted">Use-by {{ item.use_by_date or '—' }}</span>
+      <span class="muted">Use-by {{ item.use_by_date or '—' }}{% if item.use_by_estimated %} (estimated){% endif %}</span>
     </div>
   {% endif %}
 
@@ -50,10 +50,14 @@
         <div><span class="kv-label">Category</span><span class="kv-value">{{ item.category or "—" }}</span></div>
         <div><span class="kv-label">Bin</span><span class="kv-value">{{ item.bin_number or "—" }}</span></div>
         <div><span class="kv-label">Qty</span><span class="kv-value">{{ item.quantity }} {{ item.unit or "" }}</span></div>
+        {% if item.pack_size is not none or item.amount_left is not none %}
+        <div><span class="kv-label">Pack size</span><span class="kv-value">{{ '%g'|format(item.pack_size) if item.pack_size is not none else "—" }} {{ item.pack_unit or "" }}</span></div>
+        <div><span class="kv-label">Amount left</span><span class="kv-value">{{ '%g'|format(item.amount_left) if item.amount_left is not none else "—" }} {{ item.pack_unit or "" }}</span></div>
+        {% endif %}
         <div><span class="kv-label">Location</span><span class="kv-value">{{ item.location or "—" }}</span></div>
         <div><span class="kv-label">Condition</span><span class="kv-value">{{ item.condition or "—" }}</span></div>
         <div><span class="kv-label">{{ item.origin_date_label or "Cooked On" }}</span><span class="kv-value">{{ item.origin_date or "—" }}</span></div>
-        <div><span class="kv-label">Use-by</span><span class="kv-value">{{ item.use_by_date or "—" }}</span></div>
+        <div><span class="kv-label">Use-by</span><span class="kv-value">{{ item.use_by_date or "—" }}{% if item.use_by_estimated %} <span class="muted">(estimated)</span>{% endif %}</span></div>
         <div><span class="kv-label">Use Within</span><span class="kv-value">{{ item.use_within or "—" }}</span></div>
         <div>
           <span class="kv-label">Depleted</span>
@@ -127,12 +131,12 @@
 
       <div class="sidebar-section">
         <span class="sidebar-section-label">Print Labels</span>
-        <form method="post" action="{{ url_for('print_label_post', item_id=item.id) }}" class="sidebar-print-form">
+        <form method="get" action="{{ url_for('print_label_get', item_id=item.id) }}" class="sidebar-print-form">
           <label for="print-copies-{{ item.id }}" class="muted" style="font-size:12px;">Copies</label>
           <input id="print-copies-{{ item.id }}" name="copies" type="number"
                  min="1" max="{{ max_label_copies }}" value="1"
                  class="input input-small" style="width:56px;" aria-label="Number of labels">
-          <button class="btn sidebar-btn" type="submit" style="flex:1;">Print</button>
+          <button class="btn sidebar-btn" type="submit" style="flex:1;">Choose label &amp; print</button>
         </form>
         <a class="btn btn-ghost sidebar-btn" href="{{ url_for('label_png', item_id=item.id) }}"
            target="_blank" rel="noopener">Preview Label</a>
@@ -158,7 +162,7 @@
 
       <div class="sidebar-section sidebar-section-danger">
         <form method="post" action="{{ url_for('delete_item', item_id=item.id) }}" style="display:contents"
-              onsubmit="return confirm('Delete this item permanently?');">
+              onsubmit="return confirm('Delete this item for good? Its label will stop working. If it has been used up, press Cancel and use Mark Depleted instead.');">
           <button class="btn btn-danger sidebar-btn" type="submit">
             {{ 'Delete Permanently' if item.depleted_at else 'Delete Item' }}
           </button>

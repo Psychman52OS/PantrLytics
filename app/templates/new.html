@@ -1,4 +1,12 @@
 {% extends "layout.html" %}
+{% macro more_photo_button(label, hint) %}
+      <label class="file-input" style="margin-bottom:10px;">
+        <span class="file-btn">📷 {{ label }}</span>
+        <input class="input" type="file" name="more_photo" id="more-photo" accept="image/*" capture="environment">
+        <span class="file-name">{{ hint }}</span>
+      </label>
+      <p class="muted" id="more-status" hidden>Reading the photo…</p>
+{% endmacro %}
 {% block title %}New Item · Inventory & Labels{% endblock %}
 {% block content %}
 <section class="card">
@@ -7,8 +15,46 @@
   {% if error %}
     <div class="alert alert-error">{{ error }}</div>
   {% endif %}
+  {% if scan_notice %}
+    <div class="alert-expiry ok">{{ scan_notice }}</div>
+  {% endif %}
+  {% if form_values.reuse_serial %}
+    <div class="alert-expiry ok">This item takes the code from the label you scanned, so that label works again once it's saved.</div>
+  {% endif %}
+  {% if link_candidates %}
+  <form class="form-grid" method="post" id="link-form" action="" style="margin-bottom:16px;">
+    <input type="hidden" name="product_barcode" value="{{ form_values.product_barcode }}">
+    <div class="field field--full">
+      <label for="link-item">Already in the pantry? Pick it so this barcode finds it next time</label>
+      <select class="input" id="link-item" required>
+        <option value="">Choose the existing item</option>
+        {% for it in link_candidates %}
+        <option value="{{ url_for('scan_link', item_id=it.id) }}">{{ it.name }}{% if it.location %} · {{ it.location }}{% endif %}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div class="field field--full">
+      <button class="btn btn-secondary" type="submit">Use the existing item</button>
+    </div>
+  </form>
+  <script>
+  document.getElementById('link-form').addEventListener('submit', function(e){
+    var url = document.getElementById('link-item').value;
+    if (!url) { e.preventDefault(); return; }
+    this.action = url;
+  });
+  </script>
+  {% endif %}
 
-  <form class="form-grid js-validate-required" method="post" enctype="multipart/form-data">
+  <form class="form-grid js-validate-required" method="post" action="{{ url_for('new_item') }}" enctype="multipart/form-data">
+    <input type="hidden" name="scan_photo" value="{{ form_values.scan_photo or '' }}">
+    <input type="hidden" name="reuse_serial" value="{{ form_values.reuse_serial or '' }}">
+    {% set front_first = form_values.scan_photo and has_label_reader and not form_values.name %}
+    {% if front_first %}
+    <div class="field field--full">
+      {{ more_photo_button("Photograph the front of the pack", "Fills in the name, size and best-before") }}
+    </div>
+    {% endif %}
     <div class="field">
       <label>Name {% if 'name' in required_fields %}(REQUIRED){% endif %}</label>
       <input class="input" type="text" name="name"
@@ -62,7 +108,7 @@
     </div>
 
     <div class="field">
-      <label>Unit {% if 'unit' in required_fields %}(REQUIRED){% endif %}</label>
+      <label>Counted as (jar, bag, pack) {% if 'unit' in required_fields %}(REQUIRED){% endif %}</label>
       <input class="input" type="text" name="unit" list="unit-list"
              value="{{ form_values.unit or 'each' }}"
              {% if 'unit' in required_fields %}required{% endif %}>
@@ -143,8 +189,43 @@
       >{{ form_values.notes or "" }}</textarea>
     </div>
 
+    <div class="field">
+      <label>Pack size</label>
+      <input class="input" type="number" min="0" step="any" name="pack_size"
+             value="{{ form_values.pack_size or '' }}">
+    </div>
+
+    <div class="field">
+      <label>Pack unit (g, ml, each)</label>
+      <input class="input" type="text" name="pack_unit"
+             value="{{ form_values.pack_unit or '' }}">
+    </div>
+
+    <div class="field">
+      <label>Amount left (all packs)</label>
+      <input class="input" type="number" min="0" step="any" name="amount_left"
+             placeholder="Full packs unless you change it"
+             value="{{ form_values.amount_left or '' }}">
+      <div class="js-amount-quick" style="display:flex; gap:6px; margin-top:6px; flex-wrap:wrap;">
+        <span class="muted" style="align-self:center;">Open pack:</span>
+        <button type="button" class="btn btn-secondary btn-sm" data-frac="1">Full</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-frac="0.75">¾</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-frac="0.5">½</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-frac="0.25">¼</button>
+      </div>
+    </div>
+
+    <div class="field">
+      <label>Product barcode</label>
+      <input class="input" type="text" inputmode="numeric" name="product_barcode"
+             value="{{ form_values.product_barcode or '' }}">
+    </div>
+
     <div class="field field--full">
-      <label>Photos</label>
+      {% if form_values.scan_photo and has_label_reader and not front_first %}
+      {{ more_photo_button("Read size or best-before from another photo", "Front of pack or the date") }}
+      {% endif %}
+      <label>Photos{% if form_values.scan_photo %} (the scan photo is attached already){% endif %}</label>
       <div class="photo-input-row">
         <label class="file-input">
           <span class="file-btn">📷 Take photo</span>
@@ -166,6 +247,18 @@
   </form>
 </section>
 <script>
+(function(){
+  // Extra scan photo: send the whole form to /scan/more so nothing typed is lost
+  const more = document.getElementById('more-photo');
+  if (!more) return;
+  more.addEventListener('change', function(){
+    if (!more.files || !more.files.length) return;
+    const form = more.form;
+    form.action = "{{ url_for('scan_more') }}";
+    document.getElementById('more-status').hidden = false;
+    form.submit();
+  });
+})();
 (function(){
   const sel = document.getElementById('new-origin-label-sel');
   const inp = document.getElementById('new-origin-label-val');

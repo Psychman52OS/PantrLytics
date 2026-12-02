@@ -145,7 +145,7 @@
                   </form>
                   {% endif %}
                   <form method="post" action="{{ url_for('delete_item', item_id=item.id) }}" style="display:contents"
-                        onsubmit="return confirm('Delete this item permanently?');">
+                        onsubmit="return confirm('Delete this item for good? Its label will stop working. If it has been used up, press Cancel and use Mark Depleted instead.');">
                     <button class="row-menu-item row-menu-danger" type="submit">Delete</button>
                   </form>
                 </div>
@@ -203,7 +203,7 @@
             </form>
             {% endif %}
             <form method="post" action="{{ url_for('delete_item', item_id=item.id) }}" style="display:contents"
-                  onsubmit="return confirm('Delete this item permanently?');">
+                  onsubmit="return confirm('Delete this item for good? Its label will stop working. If it has been used up, press Cancel and use Mark Depleted instead.');">
               <button class="row-menu-item row-menu-danger" type="submit">Delete</button>
             </form>
           </div>

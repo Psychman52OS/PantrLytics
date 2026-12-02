@@ -1,5 +1,6 @@
 import os, io, subprocess, tempfile, hashlib
 import zipfile
+import re
 import threading
 import time
 import signal
@@ -12,6 +13,7 @@ import socket
 from typing import Optional, List
 
 from fastapi import FastAPI, Request, Form, UploadFile, File, Response
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import (
     HTMLResponse,
@@ -44,7 +46,7 @@ except Exception as e:
 # Timezone / datetime formatting helper
 # -------------------------------------------------
 LOCAL_TZ = tzlocal.get_localzone()
-APP_VERSION = "2026.04.02"
+APP_VERSION = "2026.12.01"
 APP_INTERNAL_PORT = 8099
 
 
@@ -108,6 +110,18 @@ def merged_config():
 
 
 config = merged_config()
+
+# Add-on options that must never leave the box (backups, pages, JSON)
+SECRET_OPTION_KEYS = {"anthropic_api_key"}
+
+
+def _options_without_secrets(opts: dict) -> dict:
+    return {k: v for k, v in opts.items() if k not in SECRET_OPTION_KEYS}
+
+
+def _anthropic_api_key() -> str:
+    """Key for the label-reading fallback; env wins for local dev."""
+    return (os.environ.get("ANTHROPIC_API_KEY") or load_options().get("anthropic_api_key") or "").strip()
 BASE_URL = config["base_url"].rstrip("/")  # used for QR/links
 IPP_HOST = config["ipp_host"]
 IPP_PRINTER = config["ipp_printer"]
@@ -159,6 +173,11 @@ DEFAULT_UNIT_ENTRIES = [
     {"name": "packages", "adjustable": False},
 ]
 MAX_LABEL_COPIES = 25  # Safety limit for print jobs triggered via UI
+PANTRY_MEDIA = "Custom.62x30mm"
+PANTRY_PRINTABLE_WIDTH_MM = 59  # The ptouch PPD adds about 1.5 mm on each side.
+SMALL_MEDIA = "w79h252"  # Existing 29 x 90 mm stock; retain its current print path.
+SUPPORTED_LABEL_MEDIA = (SMALL_MEDIA, PANTRY_MEDIA, "w154h64", "w154h198")
+PANTRY_PRESET_NAME = "Pantry — removable 62 × 30 mm"
 DEPLETION_REASONS = [
     "Consumed/Used",
     "Discarded (expired/spoiled)",
@@ -250,6 +269,15 @@ class Item(SQLModel, table=True):
     depleted_at: Optional[str] = None  # ISO timestamp when item was marked depleted
     depleted_reason: Optional[str] = None
     depleted_qty: Optional[int] = None
+
+    # Pantry stock: quantity counts packs; amount_left is the total across them
+    pack_size: Optional[float] = None  # amount in one pack, in pack_unit
+    pack_unit: Optional[str] = None  # e.g. g, ml, each
+    amount_left: Optional[float] = None
+    amount_checked_at: Optional[str] = None  # date amount_left was last known true; restocks add on without moving it
+    stockcode: Optional[str] = None  # Woolworths stockcode
+    product_barcode: Optional[str] = None  # manufacturer EAN/UPC
+    use_by_estimated: Optional[bool] = None  # use_by_date is a shelf-life guess, not read off the pack
 
     created_at: str = Field(
         default_factory=lambda: dt.datetime.utcnow().isoformat()
@@ -434,6 +462,13 @@ EXPORTABLE_FIELDS = [
     {"key": "depleted_at", "label": "Depleted at"},
     {"key": "depleted_reason", "label": "Depletion reason"},
     {"key": "depleted_qty", "label": "Depleted qty"},
+    {"key": "pack_size", "label": "Pack size"},
+    {"key": "pack_unit", "label": "Pack unit"},
+    {"key": "amount_left", "label": "Amount left"},
+    {"key": "amount_checked_at", "label": "Amount checked at"},
+    {"key": "stockcode", "label": "Stockcode"},
+    {"key": "product_barcode", "label": "Product barcode"},
+    {"key": "use_by_estimated", "label": "Use-by estimated"},
     {"key": "created_at", "label": "Created at"},
 ]
 EXPORTABLE_FIELD_KEYS = [f["key"] for f in EXPORTABLE_FIELDS]
@@ -471,6 +506,13 @@ def init_db():
         ensure_column(conn, "item", "depleted_qty", "INTEGER")
         ensure_column(conn, "item", "origin_date", "VARCHAR")
         ensure_column(conn, "item", "origin_date_label", "VARCHAR")
+        ensure_column(conn, "item", "pack_size", "FLOAT")
+        ensure_column(conn, "item", "pack_unit", "VARCHAR")
+        ensure_column(conn, "item", "amount_left", "FLOAT")
+        ensure_column(conn, "item", "amount_checked_at", "VARCHAR")
+        ensure_column(conn, "item", "stockcode", "VARCHAR")
+        ensure_column(conn, "item", "product_barcode", "VARCHAR")
+        ensure_column(conn, "item", "use_by_estimated", "BOOLEAN")
 
         # ensure created_at on supporting tables
         for tbl in ("category", "bin", "location", "usewithin"):
@@ -512,6 +554,7 @@ def init_db():
     # Seed default UseWithin options if table is empty
     ensure_usewithin_defaults()
     ensure_origin_date_label_defaults()
+    ensure_pantry_label_preset()
 
 
 def ensure_usewithin_defaults():
@@ -1223,7 +1266,7 @@ def create_backup_zip(opts: dict, session: Session, target_dir: str | None = Non
             zf.writestr("export.csv", csv_bytes)
 
         if opts.get("include_config") and os.path.isfile(ADDON_OPTIONS_PATH):
-            zf.write(ADDON_OPTIONS_PATH, arcname="options.json")
+            zf.writestr("options.json", json.dumps(_options_without_secrets(load_options()), indent=2))
 
     return fpath, fname
 
@@ -1244,7 +1287,7 @@ def _push_options_to_supervisor(options_json_path: str):
         with open(options_json_path, "r") as f:
             opts = json.load(f)
         # Only forward keys defined in the add-on schema; drop internal-only keys
-        allowed = {"base_url", "ipp_host", "ipp_printer", "serial_prefix"}
+        allowed = {"base_url", "ipp_host", "ipp_printer", "serial_prefix", "anthropic_api_key"}
         payload = json.dumps({"options": {k: v for k, v in opts.items() if k in allowed}}).encode()
         req = _urlreq.Request(
             "http://supervisor/addons/self/options",
@@ -1329,9 +1372,17 @@ def restore_backup(zip_path: str) -> dict:
                     zf.extract(member, path=tmpdir)
                     try:
                         src = os.path.join(tmpdir, member)
-                        shutil.copyfile(src, ADDON_OPTIONS_PATH)
+                        # Backups never carry secrets, so keep the ones set now
+                        current = load_options()
+                        with open(src, "r") as f:
+                            restored = _options_without_secrets(json.load(f))
+                        for key in SECRET_OPTION_KEYS:
+                            if current.get(key):
+                                restored[key] = current[key]
+                        with open(ADDON_OPTIONS_PATH, "w") as f:
+                            json.dump(restored, f, indent=2)
                         # Also push to the HA Supervisor API so the config tab updates
-                        _push_options_to_supervisor(src)
+                        _push_options_to_supervisor(ADDON_OPTIONS_PATH)
                         summary["options"] = True
                     except Exception as e:
                         print("[RESTORE] options restore error", e)
@@ -1588,6 +1639,40 @@ def _log_port_notice():
         ensure_units_from_items(session)
         _log_unit_snapshot(session, label="startup")
 
+def normalize_barcode(v) -> str | None:
+    """Digits only; a 12-digit UPC-A becomes its 13-digit EAN form so scans and Woolworths codes match."""
+    digits = re.sub(r"\D", "", str(v or ""))
+    if len(digits) == 12:
+        digits = "0" + digits
+    return digits or None
+
+
+def parse_pack_size(text: str | None) -> tuple[float | None, str | None]:
+    """'750 g' -> (750, 'g'); '1kg' -> (1000, 'g'); '1.5L' -> (1500, 'ml'); '6 pack' -> (6, 'each')."""
+    m = re.search(r"(\d+(?:[.,]\d+)?)\s*(kg|g|ml|l|litres?|liters?|pack|pk|each|ea)\b", (text or "").lower())
+    if not m:
+        return None, None
+    amount = float(m.group(1).replace(",", "."))
+    unit = m.group(2)
+    if unit == "kg":
+        return amount * 1000, "g"
+    if unit in ("l", "litre", "litres", "liter", "liters"):
+        return amount * 1000, "ml"
+    if unit in ("pack", "pk", "each", "ea"):
+        return amount, "each"
+    return amount, unit
+
+
+def _to_float(v) -> float | None:
+    """Parse an optional number; blank or invalid gives None."""
+    if v is None or (isinstance(v, str) and not v.strip()):
+        return None
+    try:
+        return float(v)
+    except (ValueError, TypeError):
+        return None
+
+
 def _norm(s: str | None) -> str | None:
     if s is None:
         return None
@@ -1723,6 +1808,149 @@ def startup():
 # -----------------------------
 # Label image helpers
 # -----------------------------
+def layout_pantry_title(
+    draw: ImageDraw.ImageDraw,
+    name: str,
+    font_factory,
+    max_width: int,
+    scale: float,
+) -> tuple[list[str], ImageFont.FreeTypeFont, int, int]:
+    """Fit the complete item name above the details without clipping or ellipses."""
+    def fits(value: str, face: ImageFont.FreeTypeFont) -> bool:
+        left, _, right, _ = draw.textbbox((0, 0), value, font=face, stroke_width=1)
+        return right - left <= max_width
+
+    def wrap(face: ImageFont.FreeTypeFont) -> list[str]:
+        lines: list[str] = []
+        current = ""
+        for word in name.split():
+            candidate = f"{current} {word}" if current else word
+            if fits(candidate, face):
+                current = candidate
+                continue
+            if current:
+                lines.append(current)
+                current = ""
+            # A single long word may need a line break too. Keep every letter.
+            for character in word:
+                if current and not fits(current + character, face):
+                    lines.append(current)
+                    current = ""
+                current += character
+        if current:
+            lines.append(current)
+        return lines
+
+    base_size = round(57 * scale)
+    for limit, start, minimum, top in (
+        (2, base_size, min(base_size, 42), 41),
+        (3, min(base_size, 57), 29, 10),
+        (4, min(base_size, 42), 16, 6),
+    ):
+        for size in range(start, minimum - 1, -1):
+            face = font_factory(size)
+            lines = wrap(face)
+            step = round(size * 1.18)
+            if len(lines) <= limit and top + (len(lines) - 1) * step + size <= 207:
+                return lines, face, (82 if len(lines) == 1 else top), step
+    raise ValueError("Item name is too long for the Pantry label")
+
+
+def make_pantry_label_image(
+    item: Item,
+    preset: LabelPreset,
+    link_override: str | None = None,
+) -> Image.Image:
+    """Render a compact 62 mm-wide, 30 mm-long continuous-roll label at 300 dpi."""
+    width = round(62 / 25.4 * 300)
+    height = round(30 / 25.4 * 300)
+    image = Image.new("L", (width, height), 255)
+    draw = ImageDraw.Draw(image)
+    def font(size: int, bold: bool = False):
+        filename = "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"
+        candidates = [
+            # Keep preview and add-on measurements identical across hosts.
+            os.path.join(BASE_DIR, "fonts", filename),
+            os.path.join("/usr/share/fonts/truetype/dejavu", filename),
+            os.path.join("/usr/share/fonts/TTF", filename),
+            "/System/Library/Fonts/Supplemental/Arial Bold.ttf" if bold else "/System/Library/Fonts/Supplemental/Arial.ttf",
+        ]
+        for path in candidates:
+            try:
+                return ImageFont.truetype(path, size)
+            except OSError:
+                continue
+        return ImageFont.load_default()
+
+    scale = max(0.7, min(1.2, float(preset.font_scale or 1.0)))
+    detail_font = font(round(37 * scale))
+
+    def fit_line(value: str, face, max_width: int) -> str:
+        value = value.strip()
+        if draw.textbbox((0, 0), value, font=face)[2] <= max_width:
+            return value
+        while value and draw.textbbox((0, 0), value + "…", font=face)[2] > max_width:
+            value = value[:-1]
+        return value.rstrip() + "…"
+
+    margin = 20
+    qr_size = 220
+    left_width = width - 2 * margin - qr_size - 22 if preset.include_qr else width - 2 * margin
+    name = (item.name or "Item").strip()
+    if preset.include_name:
+        def title_font(size: int):
+            return font(size, bold=True)
+
+        title_lines, face, title_top, line_step = layout_pantry_title(
+            draw, name, title_font, left_width - 8, scale,
+        )
+        for index, line in enumerate(title_lines):
+            draw.text(
+                (margin, title_top + index * line_step), line,
+                font=face, fill=0, stroke_width=1, stroke_fill=0,
+            )
+
+    if preset.include_qr:
+        qr = qrcode.make(link_override or build_item_link(item), image_factory=qrcode.image.pil.PilImage)
+        qr = qr.resize((qr_size, qr_size), Image.Resampling.NEAREST)
+        image.paste(qr, (width - margin - qr_size, 70))
+
+    details: list[str] = []
+    if preset.include_qty_unit:
+        details.append(f"Qty: {item.quantity} {(item.unit or '').strip()}".strip())
+    if preset.include_use_by and item.use_by_date:
+        details.append(f"Use by: {item.use_by_date}")
+    if preset.include_location and item.location:
+        details.append(f"Loc: {item.location}")
+    if preset.include_bin and item.bin_number:
+        details.append(f"Bin: {item.bin_number}")
+    if preset.include_condition and item.condition:
+        details.append(f"Cond: {item.condition}")
+    if preset.include_cook_date and item.origin_date:
+        details.append(f"{item.origin_date_label or 'Origin'}: {item.origin_date}")
+    if preset.include_use_within and getattr(item, "use_within", None):
+        details.append(f"Use within: {item.use_within}")
+
+    for index, detail in enumerate(details[:2]):
+        draw.text((margin, 219 + index * 45), fit_line(detail, detail_font, left_width), font=detail_font, fill=0)
+    return image
+
+
+def pantry_image_for_print(image: Image.Image) -> Image.Image:
+    """Fit the approved 62 × 30 mm design into the roll's printable width.
+
+    CUPS expands a full-width 62 mm PNG by the ptouch PPD's side margins,
+    making the raster command falsely declare 65 mm media. A 59 mm PNG
+    keeps that declaration at the loaded roll's actual 62 mm width.
+    """
+    width = round(PANTRY_PRINTABLE_WIDTH_MM / 25.4 * 300)
+    height = round(image.height * width / image.width)
+    scaled = image.resize((width, height), Image.Resampling.LANCZOS)
+    printable = Image.new("L", (width, image.height), 255)
+    printable.paste(scaled, (0, (image.height - height) // 2))
+    return printable
+
+
 def make_label_image(
     item: Item,
     preset: LabelPreset | None = None,
@@ -1737,6 +1965,9 @@ def make_label_image(
       - font scale
       - basic alignment (left / center)
     """
+    if preset is not None and preset.media == PANTRY_MEDIA:
+        return make_pantry_label_image(item, preset, link_override)
+
     dpi = 300
     w = int((89 / 25.4) * dpi)  # 89mm wide
     h = int((28 / 25.4) * dpi)  # 28mm high
@@ -2070,6 +2301,40 @@ def get_default_preset(session: Session) -> LabelPreset:
     session.commit()
     session.refresh(preset)
     return preset
+
+
+def ensure_pantry_label_preset() -> None:
+    """Add the optional pantry profile without changing any existing default."""
+    with Session(engine) as session:
+        existing = session.exec(
+            select(LabelPreset).where(LabelPreset.name == PANTRY_PRESET_NAME)
+        ).first()
+        if existing:
+            return
+        session.add(LabelPreset(
+            name=PANTRY_PRESET_NAME,
+            media=PANTRY_MEDIA,
+            printer_side="auto",
+            include_name=True,
+            include_location=False,
+            include_bin=False,
+            include_qty_unit=True,
+            include_condition=False,
+            include_cook_date=False,
+            include_use_by=True,
+            include_use_within=False,
+            include_qr=True,
+            align_center=False,
+            font_scale=1.0,
+            is_default=False,
+        ))
+        try:
+            session.commit()
+        except Exception as error:
+            # Concurrent first boots may race to create this uniquely named preset.
+            session.rollback()
+            if not session.exec(select(LabelPreset).where(LabelPreset.name == PANTRY_PRESET_NAME)).first():
+                raise error
 
 
 def _get_item_or_404(session: Session, item_id: int) -> Item:
@@ -2455,6 +2720,13 @@ async def import_csv(request: Request, file: UploadFile = File(...)):
                 depleted_at=_val(row, "depleted_at"),
                 depleted_reason=_val(row, "depleted_reason"),
                 depleted_qty=depleted_qty,
+                pack_size=_to_float(_val(row, "pack_size")),
+                pack_unit=_val(row, "pack_unit"),
+                amount_left=_to_float(_val(row, "amount_left")),
+                amount_checked_at=_val(row, "amount_checked_at"),
+                stockcode=_val(row, "stockcode"),
+                product_barcode=_val(row, "product_barcode"),
+                use_by_estimated=(_val(row, "use_by_estimated") or "").strip().lower() in ("1", "true", "yes") or None,
                 created_at=_val(row, "created_at") or dt.datetime.utcnow().isoformat(),
             )
             session.add(item)
@@ -2865,6 +3137,522 @@ def items_updated_at():
     return {"updated_at": _inventory_update_token()}
 
 
+# -----------------------------
+# Scan to add: barcode first, then Open Food Facts, then Claude reads the label
+# -----------------------------
+SCAN_MAX_BYTES = 25 * 1024 * 1024
+SCAN_PHOTO_RE = re.compile(r"^\d+_[0-9a-f]{32}\.jpg$")
+LABEL_MODEL = "claude-opus-5-5"
+CONTAINER_TYPES = ["jar", "bottle", "bag", "box", "can", "packet", "tub", "tube", "carton", "pouch"]
+def _label_schema(categories: list[str]) -> dict:
+    return {
+        "type": "object",
+        "properties": {
+            "name": {"type": "string", "description": "Product name as a shopper would say it, without brand or pack size; empty if unreadable"},
+            "brand": {"type": "string", "description": "Brand, or empty"},
+            "pack_size": {"type": "number", "description": "Net amount in one pack in pack_unit, 0 if not shown"},
+            "pack_unit": {"type": "string", "enum": ["g", "ml", "each", ""]},
+            "barcode": {"type": "string", "description": "Digits printed under the barcode if legible, else empty"},
+            "best_before": {"type": "string", "description": "Best-before or use-by date printed on the pack as YYYY-MM-DD. Australian dates are day first (05/03/27 is 5 March 2027). If only a month and year are printed, give the last day of that month. Empty if no date is visible."},
+            "container": {"type": "string", "enum": CONTAINER_TYPES + [""], "description": "What the product comes in, or empty if unclear"},
+            "category": {"type": "string", "enum": list(categories) + [""], "description": "The closest of these categories, or empty if none fits"},
+        },
+        "required": ["name", "brand", "pack_size", "pack_unit", "barcode", "best_before", "category", "container"],
+        "additionalProperties": False,
+    }
+
+
+LABEL_PROMPT = (
+    "This is a photo of a grocery product from a home pantry in Australia. "
+    "Read the packaging and fill in the fields. Convert kg to g and L to ml. "
+    "Leave a field empty (or 0) rather than guessing when it is not visible."
+)
+
+# Open Food Facts category tags -> PantrLytics category, first match wins; only used if that category exists
+OFF_CATEGORY_RULES = [
+    (("maple", "syrup", "honey", "jam", "marmalade", "sweet-spread", "chocolate-spread", "topping"), "Topping"),
+    (("cereal", "grain", "rice", "pasta", "noodle", "legume", "pulse", "lentil", "bean", "oat", "flour",
+      "couscous", "quinoa", "barley", "tapioca", "polenta"), "Grains"),
+    (("yeast-extract", "sugar", "salt", "oil", "vinegar", "sauce", "condiment", "spice", "herb", "stock",
+      "baking", "spread", "canned", "tinned", "nut", "seed", "dried"), "Staples"),
+]
+
+
+def category_from_off(tags: list[str], categories: list[str]) -> str | None:
+    known = {c.lower(): c for c in categories}
+    for keywords, category in OFF_CATEGORY_RULES:
+        if category.lower() not in known:
+            continue
+        if any(k in tag for tag in tags or [] for k in keywords):
+            return known[category.lower()]
+    return None
+
+
+class LabelReadError(Exception):
+    pass
+
+
+def _open_scan_image(data: bytes) -> Image.Image:
+    from PIL import ImageOps
+    img = Image.open(io.BytesIO(data))
+    img = ImageOps.exif_transpose(img)
+    return img.convert("RGB")
+
+
+def decode_retail_barcode(img: Image.Image) -> str | None:
+    """EAN/UPC only, so a PantrLytics QR label on a jar is ignored."""
+    try:
+        import zxingcpp
+    except ImportError:
+        print("[SCAN] zxing-cpp not installed; barcode decoding skipped")
+        return None
+    fmt = zxingcpp.BarcodeFormat
+    formats = (fmt.EAN13, fmt.EAN8, fmt.UPCA, fmt.UPCE)
+    # Full size first, then smaller copies: phone photos sometimes only decode once downscaled
+    for size in (None, 2000, 1200):
+        candidate = img
+        if size and max(img.size) > size:
+            candidate = img.copy()
+            candidate.thumbnail((size, size))
+        elif size:
+            continue
+        for r in zxingcpp.read_barcodes(candidate, formats=formats):
+            code = normalize_barcode(r.text)
+            if code:
+                return code
+    return None
+
+
+def lookup_open_food_facts(barcode: str) -> dict | None:
+    import urllib.request as _urlreq
+    url = (
+        f"https://world.openfoodfacts.org/api/v2/product/{barcode}.json"
+        "?fields=product_name,brands,quantity,product_quantity,product_quantity_unit,categories_tags"
+    )
+    req = _urlreq.Request(url, headers={"User-Agent": f"PantrLytics/{APP_VERSION}"})
+    try:
+        with _urlreq.urlopen(req, timeout=5) as resp:
+            data = json.loads(resp.read().decode())
+    except Exception as e:
+        print(f"[SCAN] Open Food Facts lookup failed: {e}")
+        return None
+    if data.get("status") != 1:
+        print(f"[SCAN] Open Food Facts has no record of {barcode}")
+        return None
+    product = data.get("product") or {}
+    name = (product.get("product_name") or "").strip()
+    if not name:
+        return None
+    pack_size, pack_unit = parse_pack_size(product.get("quantity"))
+    if pack_size is None:
+        qty = _to_float(product.get("product_quantity"))
+        unit = (product.get("product_quantity_unit") or "").lower()
+        if qty is not None and unit in ("g", "ml"):
+            pack_size, pack_unit = qty, unit
+    brand = (product.get("brands") or "").split(",")[0].strip()
+    return {"name": name, "brand": brand, "pack_size": pack_size, "pack_unit": pack_unit,
+            "categories_tags": product.get("categories_tags") or [], "source": "Open Food Facts"}
+
+
+def read_label_with_claude(img: Image.Image, categories: list[str] | None = None) -> dict:
+    """Ask Claude to read the label. Raises LabelReadError with a short reason on any failure."""
+    import base64
+    import anthropic
+
+    key = _anthropic_api_key()
+    if not key:
+        raise LabelReadError("no Anthropic API key is set in the add-on configuration")
+    small = img.copy()
+    small.thumbnail((1568, 1568))
+    buf = io.BytesIO()
+    small.save(buf, format="JPEG", quality=85)
+    image_b64 = base64.standard_b64encode(buf.getvalue()).decode("utf-8")
+
+    client = anthropic.Anthropic(api_key=key, timeout=30.0, max_retries=1)
+    try:
+        resp = client.beta.messages.create(
+            model=LABEL_MODEL,
+            max_tokens=8000,
+            betas=["server-side-fallback-2026-07-01"],
+            fallbacks="default",
+            output_config={"effort": "low", "format": {"type": "json_schema", "schema": _label_schema(categories or [])}},
+            messages=[{
+                "role": "user",
+                "content": [
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": image_b64}},
+                    {"type": "text", "text": LABEL_PROMPT},
+                ],
+            }],
+        )
+    except anthropic.AuthenticationError:
+        raise LabelReadError("the Anthropic API key was rejected")
+    except anthropic.RateLimitError:
+        raise LabelReadError("the label reader is busy, try again in a minute")
+    except anthropic.APIStatusError as e:
+        raise LabelReadError(f"the label reader returned an error ({e.status_code})")
+    except anthropic.APIConnectionError:
+        raise LabelReadError("the label reader could not be reached")
+    if resp.stop_reason in ("refusal", "max_tokens"):
+        raise LabelReadError("the label reader could not read this photo")
+    try:
+        text = next(b.text for b in resp.content if b.type == "text")
+        data = json.loads(text)
+    except Exception:
+        raise LabelReadError("the label reader gave an unreadable answer")
+    return {
+        "name": (data.get("name") or "").strip(),
+        "brand": (data.get("brand") or "").strip(),
+        "pack_size": _to_float(data.get("pack_size")) or None,
+        "pack_unit": data.get("pack_unit") or None,
+        "barcode": normalize_barcode(data.get("barcode")),
+        "best_before": _iso_date_or_none(data.get("best_before")),
+        "category": data.get("category") or None,
+        "container": data.get("container") or None,
+        "source": "the label photo",
+    }
+
+
+def _iso_date_or_none(v) -> str | None:
+    """Accept YYYY-MM-DD, YYYY-MM (end of month), or day-first DD/MM/YY(YY) and MM/YY(YY)."""
+    import calendar
+    text = (v or "").strip()
+    if not text:
+        return None
+    try:
+        return dt.date.fromisoformat(text).isoformat()
+    except ValueError:
+        pass
+    parts = [int(x) for x in re.findall(r"\d+", text)]
+    try:
+        if re.fullmatch(r"\d{4}-\d{1,2}", text):
+            year, month = parts
+            return dt.date(year, month, calendar.monthrange(year, month)[1]).isoformat()
+        if len(parts) == 3:
+            day, month, year = parts if parts[0] <= 31 else parts[::-1]
+            year += 2000 if year < 100 else 0
+            return dt.date(year, month, day).isoformat()
+        if len(parts) == 2:
+            month, year = parts
+            year += 2000 if year < 100 else 0
+            return dt.date(year, month, calendar.monthrange(year, month)[1]).isoformat()
+    except ValueError:
+        return None
+    return None
+
+
+def _save_scan_photo(img: Image.Image) -> str:
+    """Keep the scan photo so a new item can attach it; returns the file name used as a token."""
+    os.makedirs(PHOTOS_DIR, exist_ok=True)
+    name = f"{int(dt.datetime.utcnow().timestamp())}_{uuid.uuid4().hex}.jpg"
+    small = img.copy()
+    small.thumbnail((1600, 1600))
+    small.save(os.path.join(PHOTOS_DIR, name), format="JPEG", quality=80)
+    return name
+
+
+def _attach_scan_photo(session: Session, item: Item, tokens: str | None) -> None:
+    """Attach scan photos named by space-separated tokens; anything that isn't a fresh scan photo is ignored."""
+    for token in (tokens or "").split():
+        if os.path.basename(token) != token or not SCAN_PHOTO_RE.match(token):
+            continue
+        path = os.path.join(PHOTOS_DIR, token)
+        if not os.path.isfile(path):
+            continue
+        if session.exec(select(ItemPhoto).where(ItemPhoto.path == path)).first():
+            continue
+        session.add(ItemPhoto(item_id=item.id, path=path))
+        if not item.photo_path:
+            item.photo_path = path
+            session.add(item)
+    session.commit()
+
+
+def _find_by_product_barcode(session: Session, barcode: str | None) -> Item | None:
+    if not barcode:
+        return None
+    items = session.exec(select(Item).where(Item.product_barcode == barcode)).all()
+    items.sort(key=lambda i: i.depleted_at is not None)
+    return items[0] if items else None
+
+
+def _scan_page(request: Request, **ctx):
+    return templates.TemplateResponse(
+        "scan.html",
+        {"request": request, "has_label_reader": bool(_anthropic_api_key()), "error": "", "match": None, **ctx},
+    )
+
+
+@app.get("/scan", name="scan_page", response_class=HTMLResponse)
+def scan_page(request: Request, item: int = 0, done: str = ""):
+    # After a use or link, show the row again so the next tap or scan is one step
+    if item:
+        with Session(engine) as session:
+            match = session.get(Item, item)
+        if match:
+            return _scan_page(request, match=match, barcode=match.product_barcode, done=done)
+    return _scan_page(request)
+
+
+@app.post("/scan", name="scan_submit", response_class=HTMLResponse)
+def scan_submit(request: Request, photo: UploadFile = File(None)):
+    # Plain def: decoding and the lookups block, so FastAPI runs this in its threadpool
+    data = photo.file.read() if photo else b""
+    if not data:
+        return _scan_page(request, error="No photo came through. Try again.")
+    if len(data) > SCAN_MAX_BYTES:
+        return _scan_page(request, error="That photo is too large. Try again.")
+    try:
+        img = _open_scan_image(data)
+    except Exception as e:
+        print(f"[SCAN] could not open photo: {e}")
+        return _scan_page(request, error="That photo could not be opened. Try again.")
+
+    barcode = decode_retail_barcode(img)
+    with Session(engine) as session:
+        match = _find_by_product_barcode(session, barcode)
+        if match:
+            print(f"[SCAN] result: barcode={barcode} matches item {match.id}")
+            return _scan_page(request, match=match, barcode=barcode)
+        categories = _choices(session)[0]
+
+    info = lookup_open_food_facts(barcode) if barcode else None
+    if info:
+        info["category"] = category_from_off(info.get("categories_tags"), categories)
+    notice = ""
+    # With a key, always read the photo too: the database never has the best-before date or container
+    if not info or not info.get("pack_size") or not info.get("category") or _anthropic_api_key():
+        try:
+            label = read_label_with_claude(img, categories)
+        except LabelReadError as e:
+            label = None
+            print(f"[SCAN] label reader failed: {e}")
+            if not info:
+                notice = f"Could not fill this in automatically: {e}."
+        if label and not barcode and label.get("barcode"):
+            barcode = label["barcode"]
+            with Session(engine) as session:
+                match = _find_by_product_barcode(session, barcode)
+                if match:
+                    return _scan_page(request, match=match, barcode=barcode)
+        if label and info:
+            for key in ("pack_size", "pack_unit", "category", "best_before", "container"):
+                if not info.get(key) and label.get(key):
+                    info[key] = label[key]
+            info["source"] = "Open Food Facts and the label photo"
+        elif label and label.get("name"):
+            info = label
+        elif label:
+            notice = "Could not read the product name from the photo."
+        if label:
+            print("[SCAN] label reader found: " + (", ".join(k for k in ("name", "pack_size", "category", "best_before", "container") if label.get(k)) or "nothing"))
+
+    form_values = {
+        "location": "Pantry",
+        "quantity": 1,
+        "unit": "pack",
+        "origin_date": dt.date.today().isoformat(),
+        "origin_date_label": "Purchased On",
+        "product_barcode": barcode or "",
+        "scan_photo": _save_scan_photo(img),
+    }
+    if info:
+        _merge_into_form(form_values, info, only_empty=False)
+        notice = f"Filled in from {info['source']}. Check the details, then save."
+    elif barcode and _anthropic_api_key():
+        notice = f"Barcode {barcode} is not in the product database. Take a photo of the front of the pack to fill in the name and size."
+    elif barcode:
+        notice = (notice + " " if notice else "") + f"Barcode {barcode} was read; add the details below."
+    print(f"[SCAN] result: barcode={barcode or 'none'} database={'yes' if info and 'Open Food Facts' in info.get('source', '') else 'no'} "
+          f"name={'yes' if form_values.get('name') else 'no'} size={'yes' if form_values.get('pack_size') else 'no'} "
+          f"best_before={'yes' if form_values.get('use_by_date') else 'no'}")
+    return _new_item_page(request, form_values, notice)
+
+
+NEW_ITEM_FIELDS = (
+    "name", "category", "tags", "location", "bin_number", "quantity", "unit", "condition",
+    "origin_date", "origin_date_label", "use_by_date", "use_within", "notes", "review_window_days",
+    "pack_size", "pack_unit", "product_barcode", "amount_left", "scan_photo",
+)
+
+
+def _merge_into_form(form_values: dict, info: dict, only_empty: bool) -> list[str]:
+    """Copy what a lookup found into the New Item form; returns the labels of fields filled."""
+    found = {
+        "name": info.get("name") or "",
+        "pack_size": "%g" % info["pack_size"] if info.get("pack_size") else "",
+        "pack_unit": info.get("pack_unit") or "",
+        "category": info.get("category") or "",
+        "use_by_date": info.get("best_before") or "",
+        "notes": f"Brand: {info['brand']}" if info.get("brand") else "",
+        "unit": info.get("container") or "",
+    }
+    labels = {"name": "name", "pack_size": "size", "pack_unit": "size", "category": "category",
+              "use_by_date": "best-before date", "notes": "brand", "unit": "container"}
+    filled = []
+    for key, value in found.items():
+        current = str(form_values.get(key) or "").strip()
+        if key == "unit" and current == "pack":
+            current = ""  # the scan default, not something typed
+        if value and (not only_empty or not current):
+            form_values[key] = value
+            if labels[key] not in filled:
+                filled.append(labels[key])
+    return filled
+
+
+def _new_item_page(request: Request, form_values: dict, notice: str):
+    with Session(engine) as session:
+        cats, bins, locations, use_withins = _choices(session)
+        unit_names = get_unit_names(session)
+        required_fields = get_required_field_keys(session)
+        audit_window_days = int(_get_setting(session, "audit_window_days", "30") or "30")
+        origin_date_labels = get_origin_date_label_names(session)
+        # A scanned barcode on no row yet may belong to a row added before barcodes, so offer those first
+        link_candidates = []
+        if form_values.get("product_barcode"):
+            link_candidates = sorted(
+                session.exec(select(Item).where(Item.depleted_at == None, Item.product_barcode == None)).all(),  # noqa: E711
+                key=lambda i: ((i.location or "") != "Pantry", (i.name or "").lower()),
+            )
+    return templates.TemplateResponse(
+        "new.html",
+        {
+            "request": request,
+            "cats": cats,
+            "bins": bins,
+            "locations": locations,
+            "use_withins": use_withins,
+            "units": unit_names,
+            "required_fields": required_fields,
+            "audit_window_days": audit_window_days,
+            "origin_date_labels": origin_date_labels,
+            "form_values": form_values,
+            "error": "",
+            "scan_notice": notice.strip(),
+            "link_candidates": link_candidates,
+            "has_label_reader": bool(_anthropic_api_key()),
+        },
+    )
+
+
+@app.post("/scan/more", name="scan_more", response_class=HTMLResponse)
+async def scan_more(request: Request):
+    """Read the size or best-before date from another photo, keeping what is already on the form."""
+    form = await request.form()
+    form_values = {key: form.get(key, "") for key in NEW_ITEM_FIELDS}
+    upload = form.get("more_photo")
+    data = await upload.read() if upload and hasattr(upload, "read") else b""
+    return await run_in_threadpool(_scan_more_sync, request, form_values, data)
+
+
+def _scan_more_sync(request: Request, form_values: dict, data: bytes):
+    if not data or len(data) > SCAN_MAX_BYTES:
+        return _new_item_page(request, form_values, "No photo came through. Try again.")
+    try:
+        img = _open_scan_image(data)
+    except Exception as e:
+        print(f"[SCAN] could not open extra photo: {e}")
+        return _new_item_page(request, form_values, "That photo could not be opened. Try again.")
+    if not str(form_values.get("product_barcode") or "").strip():
+        form_values["product_barcode"] = decode_retail_barcode(img) or ""
+    with Session(engine) as session:
+        categories = _choices(session)[0]
+    try:
+        label = read_label_with_claude(img, categories)
+    except LabelReadError as e:
+        return _new_item_page(request, form_values, f"Could not read that photo: {e}.")
+    form_values["scan_photo"] = " ".join(filter(None, [str(form_values.get("scan_photo") or "").strip(), _save_scan_photo(img)]))
+    filled = _merge_into_form(form_values, label, only_empty=True)
+    notice = ("Added the " + ", ".join(filled) + " from the photo.") if filled else "Nothing new could be read from that photo."
+    print(f"[SCAN] extra photo filled: {', '.join(filled) or 'nothing'}")
+    return _new_item_page(request, form_values, notice)
+
+
+def _use_one_pack(item: Item) -> None:
+    """Take one pack off a row; the last one marks it used up, so it shows as running low."""
+    item.quantity = max(0, (item.quantity or 0) - 1)
+    if item.amount_left is not None:
+        item.amount_left = max(0.0, item.amount_left - (item.pack_size or 0)) if item.quantity else 0.0
+        item.amount_checked_at = dt.date.today().isoformat()
+    if item.quantity == 0:
+        item.depleted_at = dt.datetime.utcnow().isoformat()
+        item.depleted_reason = "Consumed/Used"
+        item.depleted_qty = 1
+        item.last_audit_date = dt.date.today().isoformat()
+
+
+@app.post("/scan/use/{item_id}", name="scan_use")
+def scan_use(request: Request, item_id: int):
+    with Session(engine) as session:
+        item = session.get(Item, item_id)
+        if not item:
+            return RedirectResponse(url=str(request.url_for("scan_page")), status_code=303)
+        if not item.depleted_at:
+            _use_one_pack(item)
+            session.add(item)
+            session.commit()
+    return RedirectResponse(url=str(request.url_for("scan_page")) + f"?item={item_id}&done=used", status_code=303)
+
+
+@app.post("/scan/date/{item_id}", name="scan_date")
+def scan_date(request: Request, item_id: int, use_by_date: str = Form(""), photo: UploadFile = File(None)):
+    # Plain def: the label reader blocks, so FastAPI runs this in its threadpool
+    use_by = _norm(use_by_date) or ""
+    data = photo.file.read() if photo else b""
+    error = ""
+    if not use_by and data:
+        try:
+            with Session(engine) as session:
+                categories = _choices(session)[0]
+            use_by = (read_label_with_claude(_open_scan_image(data), categories) or {}).get("best_before") or ""
+            if not use_by:
+                error = "Could not read a date in that photo. Type it in instead."
+        except LabelReadError as e:
+            error = f"Could not read the date: {e}. Type it in instead."
+        except Exception as e:
+            print(f"[SCAN] date photo failed: {e}")
+            error = "That photo could not be opened. Type the date in instead."
+    if use_by and _parse_date(use_by) is None:
+        use_by, error = "", "That date was not recognised. Use the date picker."
+    with Session(engine) as session:
+        item = session.get(Item, item_id)
+        if not item:
+            return RedirectResponse(url=str(request.url_for("scan_page")), status_code=303)
+        if use_by:
+            item.use_by_date = use_by
+            item.use_by_estimated = None
+            session.add(item)
+            session.commit()
+            session.refresh(item)
+            return RedirectResponse(url=str(request.url_for("scan_page")) + f"?item={item_id}&done=dated", status_code=303)
+    return _scan_page(request, match=item, barcode=item.product_barcode, error=error or "Pick the date from the pack first.")
+
+
+@app.post("/scan/link/{item_id}", name="scan_link")
+def scan_link(request: Request, item_id: int, product_barcode: str = Form("")):
+    barcode = normalize_barcode(product_barcode)
+    with Session(engine) as session:
+        item = session.get(Item, item_id)
+        if not item or not barcode:
+            return RedirectResponse(url=str(request.url_for("scan_page")), status_code=303)
+        item.product_barcode = barcode
+        session.add(item)
+        session.commit()
+    return RedirectResponse(url=str(request.url_for("scan_page")) + f"?item={item_id}&done=linked", status_code=303)
+
+
+@app.post("/scan/restock/{item_id}", name="scan_restock")
+def scan_restock(request: Request, item_id: int, product_barcode: str = Form("")):
+    with Session(engine) as session:
+        item = session.get(Item, item_id)
+        if not item:
+            return RedirectResponse(url=str(request.url_for("scan_page")), status_code=303)
+        _restock(item, 1, product_barcode=product_barcode, purchased_on=dt.date.today().isoformat())
+        session.add(item)
+        session.commit()
+    return RedirectResponse(url=str(request.url_for("show_item", item_id=item_id)), status_code=303)
+
+
 @app.api_route("/new", methods=["GET", "POST"], response_class=HTMLResponse)
 async def new_item(
     request: Request,
@@ -2882,6 +3670,12 @@ async def new_item(
     use_within: str = Form(""),
     notes: str = Form(""),
     review_window_days: Optional[str] = Form(None),
+    pack_size: str = Form(""),
+    pack_unit: str = Form(""),
+    product_barcode: str = Form(""),
+    amount_left: str = Form(""),
+    scan_photo: str = Form(""),
+    reuse_serial: str = Form(""),
     photos: List[UploadFile] = File([]),
 ):
     # Pydantic v2 won't coerce empty string "" to None for Optional[int], so
@@ -2901,6 +3695,8 @@ async def new_item(
         origin_date_labels = get_origin_date_label_names(session)
 
     if request.method == "GET":
+        with Session(engine) as session:
+            reuse = _reusable_serial(session, request.query_params.get("serial"))
         return templates.TemplateResponse(
             "new.html",
             {
@@ -2913,7 +3709,7 @@ async def new_item(
                 "required_fields": required_fields,
                 "audit_window_days": audit_window_days,
                 "origin_date_labels": origin_date_labels,
-                "form_values": {},
+                "form_values": {"reuse_serial": reuse} if reuse else {},
                 "error": "",
             },
         )
@@ -2991,6 +3787,12 @@ async def new_item(
                     "use_within": use_within,
                     "notes": notes,
                     "review_window_days": review_window_days,
+                    "pack_size": pack_size,
+                    "pack_unit": pack_unit,
+                    "product_barcode": product_barcode,
+                    "amount_left": amount_left,
+                    "scan_photo": scan_photo,
+                    "reuse_serial": reuse_serial,
                 },
             },
             status_code=400,
@@ -3004,7 +3806,7 @@ async def new_item(
         ensure_unit_entry(session, unit)
         ensure_unit_entry(session, unit)
 
-        serial = next_serial(session)
+        serial = _reusable_serial(session, reuse_serial) or next_serial(session)
         item = Item(
             serial_number=serial,
             name=name or "Unnamed Item",
@@ -3024,17 +3826,49 @@ async def new_item(
             photo_path=None,
             last_audit_date=dt.date.today().isoformat(),
             review_window_days=_rwd_new,
+            pack_size=_to_float(pack_size),
+            pack_unit=_norm(pack_unit) or None,
+            product_barcode=normalize_barcode(product_barcode),
         )
+        item.amount_left = _to_float(amount_left)
+        if item.amount_left is None and item.pack_size is not None:
+            item.amount_left = item.pack_size * quantity
+        if item.amount_left is not None:
+            item.amount_checked_at = dt.date.today().isoformat()
         session.add(item)
         session.commit()
         session.refresh(item)
 
         item_id = item.id
 
+        _attach_scan_photo(session, item, scan_photo)
         _save_item_photos(session, item, photos)
 
     return RedirectResponse(
         url=str(request.url_for("show_item", item_id=item_id)), status_code=303
+    )
+
+
+_REUSABLE_SERIAL = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+
+
+def _reusable_serial(session: Session, serial: Optional[str]) -> str:
+    """A deleted item's label code, if a new item can take it so the printed label works again."""
+    serial = (serial or "").strip()
+    if not serial or not _REUSABLE_SERIAL.match(serial):
+        return ""
+    taken = session.exec(select(Item).where(Item.serial_number == serial)).first()
+    return "" if taken else serial
+
+
+def _missing_item_page(request: Request, serial: str = ""):
+    """Shown when a label or link points to an item that has been deleted, instead of an empty 404."""
+    serial = serial if _REUSABLE_SERIAL.match(serial or "") else ""
+    print(f"[show_item] not found: serial={serial or '-'}")
+    return templates.TemplateResponse(
+        "missing_item.html",
+        {"request": request, "serial": serial},
+        status_code=404,
     )
 
 
@@ -3044,7 +3878,7 @@ def show_item(request: Request, item_id: int):
         item = session.get(Item, item_id)
         if not item:
             print(f"[show_item] item {item_id} not found")
-            return Response(status_code=404)
+            return _missing_item_page(request)
         photos = get_item_photos(session, item_id)
         object.__setattr__(item, "expiry_info", _expiry_info(item))
         audit_window = int(_get_setting(session, "audit_window_days", "30") or "30")
@@ -3093,7 +3927,7 @@ def show_by_serial(request: Request, serial: str):
             select(Item).where(Item.serial_number == serial)
         ).first()
         if not item:
-            return Response(status_code=404)
+            return _missing_item_page(request, serial)
         photos = get_item_photos(session, item.id)
         object.__setattr__(item, "expiry_info", _expiry_info(item))
     link = build_item_link(item, request=request)
@@ -3689,19 +4523,22 @@ def export_csv():
 # Label PNG routes (preview)
 # -----------------------------
 @app.get("/label/{item_id}.png", name="label_png")
-def label_png_file(request: Request, item_id: int):
+def label_png_file(request: Request, item_id: int, preset_id: int | None = None):
     """
     File-style PNG route, used by the "Direct label URL" link
     and anywhere we need a label preview image.
 
-    Uses the *default* label preset.
+    Uses the default preset unless a specific profile is selected.
     """
     with Session(engine) as session:
+        session.expire_on_commit = False
         item = session.get(Item, item_id)
         if not item:
             return Response(status_code=404)
 
-        preset = get_default_preset(session)
+        preset = session.get(LabelPreset, preset_id) if preset_id is not None else get_default_preset(session)
+        if not preset or preset.media not in SUPPORTED_LABEL_MEDIA:
+            return Response(status_code=404)
         link = build_item_link(item, request=request)
         png = make_label_png(item, preset, link_override=link)
 
@@ -3764,11 +4601,13 @@ async def label_preset_save(
     printer_side = (printer_side or "auto").lower()
     if printer_side not in ("auto", "left", "right"):
         printer_side = "auto"
+    if media not in SUPPORTED_LABEL_MEDIA:
+        return Response("Unsupported label media.", status_code=400)
 
     with Session(engine) as session:
         preset = LabelPreset(
             name=name.strip() or "Preset",
-            media=media.strip() or "w79h252",
+            media=media,
             printer_side=printer_side,
             include_name=include_name,
             include_location=include_location,
@@ -3856,7 +4695,7 @@ async def label_preset_delete(
 # --- Printing helpers -------------------------------------------------
 
 # Default label size used today (based on lpoptions: *w79h252)
-DEFAULT_MEDIA = "w79h252"
+DEFAULT_MEDIA = SMALL_MEDIA
 
 
 def _roll_for_media(media: str) -> str | None:
@@ -3897,13 +4736,23 @@ def _normalize_copy_count(value) -> int:
 
 @app.get("/print/{item_id}", name="print_label_get")
 def print_label_get(request: Request, item_id: int, copies: int = 1):
-    # Simple GET: print and then redirect back to the item
-    return _print_impl(
-        request,
-        item_id,
-        prefer_redirect=True,
-        copies=_normalize_copy_count(copies),
-    )
+    # A GET must never enqueue a job. Select the profile and confirm the loaded
+    # stock before the POST below sends anything to CUPS.
+    with Session(engine) as session:
+        session.expire_on_commit = False
+        item = session.get(Item, item_id)
+        if not item:
+            return Response(status_code=404)
+        default = get_default_preset(session)
+        presets = session.exec(select(LabelPreset).order_by(LabelPreset.name)).all()
+    return templates.TemplateResponse("print_label.html", {
+        "request": request,
+        "item": item,
+        "presets": [p for p in presets if p.media in SUPPORTED_LABEL_MEDIA],
+        "default_preset_id": default.id,
+        "copies": _normalize_copy_count(copies),
+        "max_label_copies": MAX_LABEL_COPIES,
+    })
 
 
 @app.post("/print/{item_id}", name="print_label_post")
@@ -3911,12 +4760,16 @@ def print_label_post(
     request: Request,
     item_id: int,
     copies: int = Form(1),
+    preset_id: int = Form(...),
+    loaded_roll_confirmed: bool = Form(False),
 ):
-    # POST (used from UI): print and then redirect back to the item
+    if not loaded_roll_confirmed:
+        return Response("Confirm the matching roll is loaded before printing.", status_code=400)
     return _print_impl(
         request,
         item_id,
         prefer_redirect=True,
+        preset_id=preset_id,
         copies=_normalize_copy_count(copies),
     )
 
@@ -3925,13 +4778,14 @@ def _print_impl(
     request: Request,
     item_id: int,
     prefer_redirect: bool = False,
-    media: str | None = None,
+    preset_id: int | None = None,
     copies: int = 1,
 ):
     """
     Core print implementation.
     """
     with Session(engine) as session:
+        session.expire_on_commit = False
         item = session.get(Item, item_id)
         if not item:
             if prefer_redirect:
@@ -3941,11 +4795,13 @@ def _print_impl(
                 )
             return JSONResponse({"ok": False, "error": "Item not found"}, status_code=404)
 
-        preset = get_default_preset(session)
+        preset = session.get(LabelPreset, preset_id) if preset_id is not None else get_default_preset(session)
+        if not preset or preset.media not in SUPPORTED_LABEL_MEDIA:
+            return Response("Unsupported label profile.", status_code=400)
 
     # If IPP not configured, fall back to label PNG preview
     if not IPP_HOST or not IPP_PRINTER:
-        label_url = request.url_for("label_png", item_id=item_id)
+        label_url = str(request.url_for("label_png", item_id=item_id)) + f"?preset_id={preset.id}"
         if prefer_redirect:
             return RedirectResponse(url=label_url, status_code=303)
         return JSONResponse(
@@ -3959,7 +4815,11 @@ def _print_impl(
 
     link = build_item_link(item, request=request)
     base_img = make_label_image(item, preset, link_override=link)
-    img_for_print = base_img.rotate(270, expand=True)
+    img_for_print = (
+        pantry_image_for_print(base_img)
+        if preset.media == PANTRY_MEDIA
+        else base_img.rotate(270, expand=True)
+    )
 
     buf = io.BytesIO()
     img_for_print.save(buf, format="PNG", dpi=(300, 300))
@@ -3969,7 +4829,7 @@ def _print_impl(
         tmp.write(png_bytes)
         tmp_path = tmp.name
 
-    media_opt = media or DEFAULT_MEDIA
+    media_opt = preset.media
     slot = _slot_for_preset(preset, media_opt)
     copies = _normalize_copy_count(copies)
 
@@ -3994,6 +4854,14 @@ def _print_impl(
     ]
     if slot:
         base_cmd.extend(["-o", f"InputSlot={slot}"])
+    if media_opt == PANTRY_MEDIA:
+        base_cmd.extend([
+            "-o", "PageSize=Custom.62x30mm",
+            "-o", "MediaType=Tape",
+            "-o", "AutoCut=True",
+            "-o", "CutLabel=1",
+            "-o", "print-scaling=none",
+        ])
 
     file_args = [tmp_path] * copies
     cmd = [*base_cmd, *file_args]
@@ -4052,10 +4920,13 @@ async def quick_label_print(
     request: Request,
     title: str = Form(""),
     description: str = Form(""),
+    small_roll_confirmed: bool = Form(False),
 ):
     """
     Print a one-off quick label that is NOT tied to an Item in the DB.
     """
+    if not small_roll_confirmed:
+        return Response("Confirm the existing small-label roll is loaded before printing.", status_code=400)
     if not IPP_HOST or not IPP_PRINTER:
         img = make_quick_label_image(title, description)
         buf = io.BytesIO()
@@ -4172,6 +5043,9 @@ async def edit_item_submit(
     use_within: str = Form(""),
     notes: str = Form(""),
     review_window_days: Optional[str] = Form(None),
+    pack_size: Optional[str] = Form(None),
+    pack_unit: Optional[str] = Form(None),
+    amount_left: Optional[str] = Form(None),
     photos: List[UploadFile] = File([]),
 ):
     # Pydantic v2 won't coerce empty string "" to None for Optional[int], so
@@ -4273,10 +5147,22 @@ async def edit_item_submit(
         item.condition = condition or None
         item.origin_date = origin_date or None
         item.origin_date_label = origin_date_label or "Cooked On"
+        if (use_by_date or None) != item.use_by_date:
+            item.use_by_estimated = None
         item.use_by_date = use_by_date or None
         item.use_within = use_within or None
         item.notes = notes or None
         item.review_window_days = _rwd
+        # Older clients that don't send the pack fields leave them untouched
+        if pack_size is not None:
+            item.pack_size = _to_float(pack_size)
+        if pack_unit is not None:
+            item.pack_unit = _norm(pack_unit) or None
+        if amount_left is not None:
+            new_amount = _to_float(amount_left)
+            if new_amount != item.amount_left:
+                item.amount_left = new_amount
+                item.amount_checked_at = dt.date.today().isoformat() if new_amount is not None else None
         item.last_audit_date = dt.date.today().isoformat()
         session.add(item)
         session.commit()
@@ -5091,11 +5977,43 @@ def api_items_expiring(days: int = 7, max_items: int = 25):
                 "category": it.category,
                 "location": it.location,
                 "use_by_date": it.use_by_date,
+                "use_by_estimated": bool(it.use_by_estimated),
                 "days_remaining": days_remaining,
                 "quantity": it.quantity,
             })
     result.sort(key=lambda x: x["days_remaining"])
     return JSONResponse(result[:max_items])
+
+
+@app.get("/api/items/lookup")
+def api_lookup_items(stockcode: str = "", product_barcode: str = "", name: str = ""):
+    """Find items by Woolworths stockcode, product barcode or exact name (case-insensitive)."""
+    stockcode = _norm(stockcode) or ""
+    product_barcode = normalize_barcode(product_barcode) or ""
+    name = (_norm(name) or "").lower()
+    if not (stockcode or product_barcode or name):
+        return JSONResponse({"ok": False, "error": "stockcode, product_barcode or name is required"}, status_code=400)
+    with Session(engine) as session:
+        matches = []
+        for item in session.exec(select(Item)).all():
+            if (
+                (stockcode and item.stockcode == stockcode)
+                or (product_barcode and item.product_barcode == product_barcode)
+                or (name and (item.name or "").strip().lower() == name)
+            ):
+                matches.append({
+                    "id": item.id,
+                    "serial_number": item.serial_number,
+                    "name": item.name,
+                    "quantity": item.quantity,
+                    "unit": item.unit,
+                    "location": item.location,
+                    "depleted_at": item.depleted_at,
+                    **_stock_fields(item),
+                })
+    # Active items first, so a re-buy tops up the row still in the cupboard
+    matches.sort(key=lambda m: m["depleted_at"] is not None)
+    return JSONResponse({"ok": True, "matches": matches})
 
 
 @app.get("/api/items/{item_id}")
@@ -5114,7 +6032,114 @@ def api_get_item(item_id: int):
         "location": item.location,
         "use_by_date": item.use_by_date,
         "depleted_at": item.depleted_at,
+        **_stock_fields(item),
     })
+
+
+def _stock_fields(item: Item) -> dict:
+    return {
+        "pack_size": item.pack_size,
+        "pack_unit": item.pack_unit,
+        "amount_left": item.amount_left,
+        "amount_checked_at": item.amount_checked_at,
+        "stockcode": item.stockcode,
+        "product_barcode": item.product_barcode,
+        "use_by_estimated": bool(item.use_by_estimated),
+    }
+
+
+def _restock(item: Item, packs: int, pack_size=None, pack_unit=None, stockcode=None,
+             product_barcode=None, purchased_on=None) -> None:
+    """Add bought packs to an item; a depleted item comes back with just the new packs."""
+    pack_size = _to_float(pack_size)
+    if pack_size is not None:
+        item.pack_size = pack_size
+    if _norm(pack_unit):
+        item.pack_unit = _norm(pack_unit)
+    if _norm(stockcode):
+        item.stockcode = _norm(stockcode)
+    if normalize_barcode(product_barcode):
+        item.product_barcode = normalize_barcode(product_barcode)
+
+    if item.depleted_at:
+        item.depleted_at = None
+        item.depleted_reason = None
+        item.depleted_qty = None
+        item.quantity = packs
+        item.amount_left = None
+        item.amount_checked_at = None
+        base_amount = 0.0
+    else:
+        item.quantity = (item.quantity or 0) + packs
+        base_amount = item.amount_left
+    if item.pack_size is not None and base_amount is not None:
+        item.amount_left = base_amount + packs * item.pack_size
+        # A revived item is fully known now; otherwise keep the earlier anchor
+        if item.amount_checked_at is None:
+            item.amount_checked_at = dt.date.today().isoformat()
+    if _norm(purchased_on):
+        item.origin_date = _norm(purchased_on)
+        item.origin_date_label = "Purchased On"
+    item.last_audit_date = dt.date.today().isoformat()
+
+
+@app.post("/api/items/{item_id}/use-by")
+async def api_set_use_by(item_id: int, request: Request):
+    """Set a row's use-by date; estimated is true for a shelf-life guess, false for a date read off the pack."""
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "Invalid JSON body"}, status_code=400)
+    use_by = _norm(body.get("use_by_date") or "")
+    if use_by and _parse_date(use_by) is None:
+        return JSONResponse({"ok": False, "error": "use_by_date must be YYYY-MM-DD"}, status_code=400)
+    with Session(engine) as session:
+        item = session.get(Item, item_id)
+        if not item:
+            return JSONResponse({"ok": False, "error": "not found"}, status_code=404)
+        item.use_by_date = use_by or None
+        item.use_by_estimated = (bool(body.get("estimated")) and bool(use_by)) or None
+        session.add(item)
+        session.commit()
+        result = {"ok": True, "item_id": item.id, "use_by_date": item.use_by_date,
+                  "use_by_estimated": bool(item.use_by_estimated)}
+    return JSONResponse(result)
+
+
+@app.post("/api/items/{item_id}/restock")
+async def api_restock_item(item_id: int, request: Request):
+    """Add bought packs to an item; a depleted item comes back with just the new packs."""
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "Invalid JSON body"}, status_code=400)
+    try:
+        packs = int(body.get("packs", 1))
+    except (ValueError, TypeError):
+        return JSONResponse({"ok": False, "error": "packs must be a whole number"}, status_code=400)
+    if packs < 1:
+        return JSONResponse({"ok": False, "error": "packs must be at least 1"}, status_code=400)
+
+    with Session(engine) as session:
+        item = session.get(Item, item_id)
+        if not item:
+            return JSONResponse({"ok": False, "error": "not found"}, status_code=404)
+        # The oldest pack's date stands, so a new date only lands on a used up or undated row
+        new_use_by = _norm(body.get("use_by_date") or "")
+        if new_use_by and (item.depleted_at or not item.use_by_date):
+            item.use_by_date = new_use_by
+            item.use_by_estimated = bool(body.get("use_by_estimated")) or None
+        _restock(
+            item, packs,
+            pack_size=body.get("pack_size"), pack_unit=body.get("pack_unit"),
+            stockcode=body.get("stockcode"), product_barcode=body.get("product_barcode"),
+            purchased_on=body.get("purchased_on"),
+        )
+        session.add(item)
+        session.commit()
+        session.refresh(item)
+        result = {"ok": True, "item_id": item.id, "quantity": item.quantity, **_stock_fields(item)}
+    return JSONResponse(result)
 
 
 @app.get("/api/form-data")
@@ -5165,6 +6190,13 @@ async def api_create_item(request: Request):
             quantity = int(quantity)
         except (ValueError, TypeError):
             quantity = 1
+    pack_size = _to_float(body.get("pack_size"))
+    pack_unit = _norm(body.get("pack_unit", "")) or None
+    amount_left = _to_float(body.get("amount_left"))
+    if amount_left is None and pack_size is not None:
+        amount_left = pack_size * quantity
+    stockcode = _norm(body.get("stockcode", "")) or None
+    product_barcode = normalize_barcode(body.get("product_barcode"))
     review_window_days = None
     rwd_raw = body.get("review_window_days")
     if rwd_raw is not None:
@@ -5218,12 +6250,19 @@ async def api_create_item(request: Request):
             origin_date=origin_date or None,
             origin_date_label=origin_date_label or "Cooked On",
             use_by_date=use_by_date or None,
+            use_by_estimated=(bool(body.get("use_by_estimated")) and bool(use_by_date)) or None,
             use_within=use_within or None,
             notes=notes or None,
             barcode=serial,
             photo_path=None,
             last_audit_date=dt.date.today().isoformat(),
             review_window_days=review_window_days,
+            pack_size=pack_size,
+            pack_unit=pack_unit,
+            amount_left=amount_left,
+            amount_checked_at=dt.date.today().isoformat() if amount_left is not None else None,
+            stockcode=stockcode,
+            product_barcode=product_barcode,
         )
         session.add(item)
         session.commit()
